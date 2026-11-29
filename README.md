@@ -20,8 +20,8 @@ A simple and efficient command-line tool to download images from Google Images u
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/rudzz1950/Web-scraper.git
-   cd Web-scraper
+   git clone https://github.com/rudzz1950/Image_web_scraper.git
+   cd Image_web_scraper
    ```
 
 2. Install the required dependencies:
