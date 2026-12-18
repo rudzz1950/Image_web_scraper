@@ -100,7 +100,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # train
-    p_train = sub.add_parser("train", help="Retrain the Observer quality classifier on stored labels")
+    p_train = sub.add_parser("train", help="Retrain the global Observer model or per-query adapters")
+    p_train.add_argument("-q", "--query", type=str, default=None, help="Train a query-specific adapter")
+    p_train.add_argument(
+        "--all-queries",
+        action="store_true",
+        help="Train global model plus every query-specific adapter with enough labels",
+    )
     p_train.add_argument("--min-labels", type=int, default=12)
     p_train.add_argument("--target-precision", type=float, default=0.85)
     p_train.add_argument(
@@ -165,6 +171,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Top feature weights: {weights}")
         else:
             print("Active learned model: none yet (rule-based baseline; add >=12 labels to activate)")
+        if status.get("query_adapters"):
+            qa = ", ".join(
+                f"{q}=v{info['version']} (AUC={info['cv_auc']:.3f})"
+                for q, info in status["query_adapters"].items()
+            )
+            print(f"Per-query adapters: {qa}")
         if status["provider_reputations"]:
             reps = ", ".join(
                 f"{p}: keep={info['keep_rate']:.0%} (n={info['samples']})"
@@ -204,7 +216,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "train":
+        if args.all_queries:
+            all_res = obs.train_all_queries(
+                min_labels=args.min_labels,
+                target_precision=args.target_precision,
+                force_promote=args.force,
+            )
+            for scope, res in all_res.items():
+                print(f"\n--- {scope} ---")
+                _print_training_result(res)
+            return 0
         res = obs.train(
+            query=args.query,
             min_labels=args.min_labels,
             target_precision=args.target_precision,
             force_promote=args.force,

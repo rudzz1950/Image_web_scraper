@@ -112,6 +112,7 @@ flowchart LR
 ```text
 Image_web_scraper/
 ├── build_dataset.py              # One-command autonomous topic -> scrape -> evaluate -> refill -> split -> export
+├── synthetic.py                  # Synthetic data generator (augment / copypaste) & 4-pillar Real-vs-Synthetic auditor CLI
 ├── scraper.py                    # Async multi-source CLI downloader (100% backwards-compatible with v1 flags)
 ├── providers.py                  # Async paginated search providers: BingProvider, OpenverseProvider, WikimediaProvider
 ├── evaluate.py                   # 5-stage dataset quality evaluator, triager, compliance enforcer & exporter CLI
@@ -124,7 +125,8 @@ Image_web_scraper/
 │   ├── semantic.py               # Stages 2-4: SigLIP/CLIP scoring, FAISS graph dedupe, kNN outliers, K-Means diversity, 2D map
 │   ├── recipes.py                # Data-Juicer-style YAML recipe loader & --dump-config exporter
 │   ├── report.py                 # Stage 5: Zero-CDN interactive report.html (Gallery, Clusters, 2D Embedding Map, BBoxes, Feedback)
-│   ├── observer.py               # SQLite + FP16 embedding memory, 4-layer drift, hybrid CV-gated learner, 3-layer efficiency engine
+│   ├── observer.py               # SQLite + FP16 embedding memory, 4-layer drift, global + per-query CV learners, 3-layer metrics
+│   ├── synthetic.py              # Physics/copy-paste synthetic generator & 4-pillar auditor (Fréchet, MMD, Realism/Recall, C2ST)
 │   └── dashboard.py              # Zero-CDN interactive efficiency_dashboard.html (SVG time-series charts)
 ├── configs/
 │   ├── general.yaml              # Generic balanced curation preset
@@ -147,10 +149,13 @@ Image_web_scraper/
 │   ├── test_upgrades.py          # 4 tests: 4-layer drift (KS/PSI/SigLIP/concept), YAML recipes, watermark detector & 2D map
 │   ├── test_build_dataset.py     # 3 tests: query expansion, ImageFolder/YOLO exports & multi-round adaptive refill
 │   ├── test_distributed.py       # 4 tests: ACK/NACK, poison-pill immediate DLQ, DLQ replay & 4-worker distributed flow
-│   └── test_production_hardening.py # 4 tests: tiered TTL retry queues, GPU micro-batching, Redis lock, S3 & compliance
+│   ├── test_production_hardening.py # 4 tests: tiered TTL retry queues, GPU micro-batching, Redis lock, S3 & compliance
+│   └── test_synthetic.py         # 3 tests: augment/copypaste generator, 4-pillar synthetic audit & per-query Observer adapters
+├── .github/workflows/tests.yml   # GitHub Actions CI running pytest across Python 3.10 & 3.11
+├── LICENSE                       # MIT License
 ├── requirements.txt              # Core, ML/CV, and distributed dependencies
 ├── commands.txt                  # Preserved example command notes
-├── Arcitecture.md                # Living internal engineering architecture & design notes
+├── ARCHITECTURE.md               # Living internal engineering architecture & design notes
 └── README.md                     # Complete documentation (this file)
 ```
 
@@ -200,7 +205,7 @@ Pass a single topic and target size; `build_dataset.py` orchestrates the entire 
 * **Two Zero-Friction Feedback Loops**:
   1. **Explicit UI Feedback**: Click `✓ Keep` / `✗ Reject` in `report.html` (sort by *Most Uncertain* for active learning) → Export `feedback.json` → `python observer.py feedback ./feedback.json`.
   2. **Implicit File Explorer Folder Diff**: Simply delete bad images from `keep/` or move good ones into `keep/`, then run `python observer.py observe <eval_dir> <curated_dir>` — the Observer diffs the folder against `eval_manifest.jsonl` and infers every label automatically.
-* **CV-Gated Hybrid Retraining (`train()`)**: Trains a regularized `LogisticRegression` on tabular quality metrics + PCA-compressed SigLIP embeddings with Stratified K-Fold CV, optimizes the keep threshold for target precision (`0.85`), and **only promotes a new version when CV AUC clears quality gates** (preventing regressions).
+* **CV-Gated Hybrid Retraining (`train()`) & Per-Query Adapters**: Trains a regularized `LogisticRegression` on tabular quality metrics + PCA-compressed SigLIP embeddings with Stratified K-Fold CV, optimizes the keep threshold for target precision (`0.85`), and **only promotes a new version when CV AUC clears quality gates**. Supports both a global model (`learned_model.pkl`) and specialized **per-query adapters** (`train --query "<q>"` or `train --all-queries`) that automatically activate for matching queries and fall back to the global model for unseen topics.
 * **4-Layer Drift Detection**:
   1. **Query-Scoped Scalar Drift**: tracks `keep_rate`, `duplicate_rate`, `avg_quality`, and `avg_relevance` against the same query's rolling 20-run baseline (falling back to global).
   2. **Distribution Drift**: Population Stability Index (`PSI >= 0.25`) + `scipy.stats.ks_2samp` (`KS >= 0.30, p < 0.01`) on `quality_score` and `relevance_score`.
@@ -317,6 +322,19 @@ python -m distributed.dlq list --limit 20
 python -m distributed.dlq replay --routing-key eval.gpu
 ```
 
+### D. Synthetic Data Generation & 4-Pillar Quality Auditing (`synthetic.py`)
+
+```bash
+# 1a. Generate physics domain-randomized synthetic images (preserving YOLO bounding boxes if provided)
+python synthetic.py generate ./datasets/topic/dataset/train -o ./synth_aug --count 100 --mode augment
+
+# 1b. OR generate Copy-Paste composited scenes onto diverse backgrounds (regenerating exact YOLO boxes)
+python synthetic.py generate ./datasets/topic/dataset/images/train --labels-dir ./datasets/topic/dataset/labels/train -o ./synth_cp --count 100 --mode copypaste
+
+# 2. Audit synthetic quality against a 100% REAL validation set (Fréchet, CMMD, Realism, Recall, C2ST, Leakage + Joint 2D Map)
+python synthetic.py audit ./datasets/topic/dataset/val ./synth_aug -o ./synth_audit
+```
+
 ---
 
 ## 8. Complete CLI Reference
@@ -373,7 +391,7 @@ python -m distributed.dlq replay --routing-key eval.gpu
 * `python observer.py status [--json]` — Runs observed, label counts, active model CV metrics, learned weights, provider yield.
 * `python observer.py feedback <feedback.json>` — Ingest `report.html` feedback and trigger CV-gated retraining.
 * `python observer.py observe <eval_dir> <curated_dir> [--flat]` — Infer labels from File Explorer edits and retrain.
-* `python observer.py train [--min-labels 12] [--target-precision 0.85]` — Run CV-gated hybrid retraining manually.
+* `python observer.py train [--query "<q>" | --all-queries] [--min-labels 12] [--target-precision 0.85]` — Run CV-gated retraining for the global model and/or per-query adapters.
 * `python observer.py policy` — Export and print `learned_policy.json`.
 * `python observer.py metrics [--json]` — Print the 3-layer efficiency scorecard.
 * `python observer.py dashboard [-o efficiency_dashboard.html]` — Generate offline SVG efficiency dashboard.
@@ -382,7 +400,7 @@ python -m distributed.dlq replay --routing-key eval.gpu
 
 ## 9. Running Tests
 
-The repository includes **32 unit and integration tests** covering all 5 layers (scraper, technical/semantic curation, 4-layer drift, YAML recipes, autonomous multi-round builder, RabbitMQ ACK/NACK/tiered-retries/DLQ, GPU micro-batching, Redis locks, S3 storage, and compliance):
+The repository includes **35 unit and integration tests** (run automatically via GitHub Actions CI in `.github/workflows/tests.yml`) covering all layers (scraper, technical/semantic curation, 4-layer drift, YAML recipes, autonomous multi-round builder, synthetic generator & 4-pillar auditor, per-query Observer adapters, RabbitMQ ACK/NACK/tiered-retries/DLQ, GPU micro-batching, Redis locks, S3 storage, and compliance):
 
 ```bash
 pytest -v

@@ -1,4 +1,4 @@
-# System Architecture & Project Context (`Arcitecture.md`)
+# System Architecture & Project Context (`ARCHITECTURE.md`)
 
 > Living architecture and context document for the **Closed-Loop Image Acquisition, Quality Curation & Continuous-Learning Observer** system.
 
@@ -47,6 +47,7 @@ flowchart LR
 ```text
 Image_web_scraper-main/
 ├── build_dataset.py          # One-command autonomous topic -> scrape -> evaluate -> refill -> train/val/test builder
+├── synthetic.py              # Synthetic data generator (augment / copypaste) & 4-pillar Real-vs-Synthetic auditor CLI
 ├── scraper.py                # Async multi-source CLI downloader (100% v1 flag-compatible)
 ├── providers.py              # Async search providers: BingProvider, OpenverseProvider, WikimediaProvider
 ├── evaluate.py               # 5-stage dataset quality evaluator, triager, and exporter CLI
@@ -60,7 +61,8 @@ Image_web_scraper-main/
 │   ├── recipes.py            # Data-Juicer-style YAML curation recipe loader & --dump-config exporter
 │   ├── report.py             # Stage 5: Zero-CDN interactive report.html (Gallery, Clusters, 2D Embedding Map, BBoxes)
 │   ├── dashboard.py          # Standalone offline efficiency_dashboard.html (SVG time-series charts)
-│   └── observer.py           # SQLite memory, telemetry, multi-layer drift (KS/PSI/SigLIP/concept), hybrid CV learner
+│   ├── synthetic.py          # Physics/copy-paste synthetic generator & 4-pillar auditor (Fréchet, MMD, Precision/Recall, C2ST)
+│   └── observer.py           # SQLite memory, telemetry, multi-layer drift, global + per-query hybrid CV learners
 ├── configs/
 │   ├── general.yaml          # Balanced generic image curation recipe
 │   ├── classification.yaml   # High-sharpness, color-preserving classification recipe
@@ -82,11 +84,14 @@ Image_web_scraper-main/
 │   ├── test_upgrades.py      # 4 statistical/embedding/concept drift, YAML recipe, detector & 2D map tests
 │   ├── test_build_dataset.py # 3 autonomous builder, ImageFolder/YOLO export & multi-round refill tests
 │   ├── test_distributed.py   # 4 RabbitMQ ACK/NACK/TTL-retry/poison-pill/DLQ & 4-worker distributed tests
-│   └── test_production_hardening.py # 4 tiered-retry, GPU micro-batching, Redis lock, S3 & compliance tests
+│   ├── test_production_hardening.py # 4 tiered-retry, GPU micro-batching, Redis lock, S3 & compliance tests
+│   └── test_synthetic.py     # 3 synthetic generator, 4-pillar auditor & per-query Observer adapter tests
+├── .github/workflows/tests.yml # GitHub Actions CI running pytest on Python 3.10 & 3.11
+├── LICENSE                   # MIT License
 ├── requirements.txt          # Core & ML/CV dependencies
 ├── commands.txt              # User's original scrape command notes (preserved)
 ├── README.md                 # User-facing installation & CLI usage guide
-└── Arcitecture.md            # This document (full system context & roadmap)
+└── ARCHITECTURE.md           # This document (full system context & roadmap)
 ```
 
 ---
@@ -222,8 +227,11 @@ pytest -v
 - [x] 3-layer efficiency monitoring (`observer.py metrics` CLI scorecard + `curator/dashboard.py` standalone `efficiency_dashboard.html` with interactive SVG time-series charts)
 - [x] RabbitMQ + Redis distributed worker layer (`docker-compose.yml`, `distributed/broker.py`, `dlq.py`, `state.py`, `storage.py`, `workers.py`, `submit.py`) with Publisher Confirms, manual ACK/NACK, tiered fixed-TTL retry queues (`q.retry.1s/5s/30s`), true GPU micro-batching (`consume_batch` + `GPUWorker.handle_batch`), Redis `SET NX` finalize locks, S3/MinIO object storage (`--profile s3`), poison-pill immediate NACK to `q.dlq`, `on_dead_letter` inflight cleanup, DLQ replay CLI, and `--local-sim`
 - [x] Safety & Compliance guardrails (`curator/compliance.py`): zero-shot SigLIP NSFW/violence filter, strict `--cc-only` / `--require-license` Creative Commons allowlist, and opt-in `--blur-pii` OpenCV face anonymization on exported splits
-- [x] 32 passing unit & integration tests + live CUDA GTX 1650 smoke verification
+- [x] Synthetic Data Generator & 4-Pillar Quality Auditor (`curator/synthetic.py`, `synthetic.py`): physics domain randomization & copy-paste compositing (with YOLO box transforms), Fréchet distance, RBF MMD, Manifold Precision/Recall, C2ST separability AUC, Val-Leakage detection, and interactive Joint Real-vs-Synthetic 2D Embedding Map (`synthetic_audit_report.html`)
+- [x] Per-Query Observer Adapters (`observer.py train --query` / `--all-queries` + automatic per-query routing with global fallback)
+- [x] Repo polish: MIT `LICENSE`, renamed `ARCHITECTURE.md`, and GitHub Actions CI (`.github/workflows/tests.yml`)
+- [x] 35 passing unit & integration tests + live CUDA GTX 1650 smoke verification
 
-### Planned Next (Roadmap)
-- [ ] **Per-Query vs. Global Observer Profiles**: optionally train query-specific adapters alongside the global quality model when curating very different visual domains (e.g., botanical leaves vs. urban vehicles).
-- [ ] **Optional Dedicated Pretrained Aesthetic MLP**: plug in LAION Improved Aesthetic MLP weights as an opt-in upgrade over the zero-shot CLIP-IQA prompt pair.
+### Planned Next (Optional Scale-Out Only)
+- [ ] **PostgreSQL + pgvector backend** if scaling Observer history past ~200k samples across >5 concurrent FinalizeWorkers.
+- [ ] **Live Docker Compose Smoke Run** (`docker compose --profile s3 up -d`) once deployed on a Docker host.

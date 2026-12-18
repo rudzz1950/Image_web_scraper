@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import pickle
+import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -55,6 +56,7 @@ class ObserverPrediction:
     model_version: int
     domain_reputation: float | None = None
     disagrees_with_rules: bool = False
+    model_scope: str = "global"
 
 
 @dataclass
@@ -158,9 +160,11 @@ class QualityObserver:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.state_dir / "observer.db"
         self.model_path = self.state_dir / "learned_model.pkl"
+        self.query_models_dir = self.state_dir / "models"
         self.policy_path = self.state_dir / "learned_policy.json"
         self._init_db()
-        self._model_bundle: dict[str, Any] | None = self._load_model_bundle()
+        self._model_bundle: dict[str, Any] | None = self._load_model_bundle(self.model_path)
+        self._query_models: dict[str, dict[str, Any]] = self._load_query_models()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -256,15 +260,37 @@ class QualityObserver:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
 
-    def _load_model_bundle(self) -> dict[str, Any] | None:
-        if not self.model_path.exists():
+    def _load_model_bundle(self, path: Path | None = None) -> dict[str, Any] | None:
+        target = path or self.model_path
+        if not target.exists():
             return None
         try:
-            with self.model_path.open("rb") as fh:
+            with target.open("rb") as fh:
                 return pickle.load(fh)
         except Exception as exc:
-            logger.warning("Could not load learned observer model %s: %s", self.model_path, exc)
+            logger.warning("Could not load learned observer model %s: %s", target, exc)
             return None
+
+    def _load_query_models(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        if not self.query_models_dir.is_dir():
+            return out
+        for p in sorted(self.query_models_dir.glob("*.pkl")):
+            bundle = self._load_model_bundle(p)
+            if bundle and (q := bundle.get("query")):
+                out[str(q).strip().lower()] = bundle
+        return out
+
+    @staticmethod
+    def _query_slug(query: str) -> str:
+        cleaned = re.sub(r"[^a-z0-9]+", "_", query.strip().lower()).strip("_")
+        return cleaned[:48] or "query"
+
+    def _resolve_model_for_query(self, query: str) -> tuple[dict[str, Any] | None, str]:
+        norm = query.strip().lower()
+        if norm and norm in self._query_models:
+            return self._query_models[norm], f"query:{norm}"
+        return self._model_bundle, "global"
 
     @property
     def active_model_version(self) -> int:
@@ -359,17 +385,10 @@ class QualityObserver:
         embeddings: np.ndarray | None = None,
         valid_indices: Sequence[int] | None = None,
     ) -> list[ObserverPrediction | None]:
-        """Score a batch of evaluated records using the active learned model (if promoted)."""
+        """Score records using per-query adapters when available, falling back to global model."""
         n = len(records)
-        if not self._model_bundle or n == 0:
+        if n == 0 or (not self._model_bundle and not self._query_models):
             return [None] * n
-
-        clf = self._model_bundle["classifier"]
-        scaler = self._model_bundle["scaler"]
-        emb_pca = self._model_bundle.get("emb_pca")
-        emb_dim = int(self._model_bundle.get("emb_dim", 0))
-        version = int(self._model_bundle["version"])
-        keep_thresh = float(self._model_bundle.get("recommended_keep_threshold", 0.5))
 
         emb_by_orig: dict[int, np.ndarray] = {}
         if embeddings is not None and valid_indices is not None:
@@ -379,53 +398,68 @@ class QualityObserver:
         domain_reps = self.get_domain_reputations(min_samples=3)
         preds: list[ObserverPrediction | None] = [None] * n
 
-        feat_rows: list[np.ndarray] = []
-        scored_indices: list[int] = []
+        # Group valid indices by resolved model scope (query-specific adapter or global)
+        grouped: dict[str, tuple[dict[str, Any], list[int]]] = {}
         for idx, rec in enumerate(records):
             if not rec.get("valid", True):
                 continue
-            base_feat = _extract_feature_vector(rec)
-            if emb_pca is not None and emb_dim > 0:
-                emb = emb_by_orig.get(idx)
-                if emb is not None and len(emb) == emb_dim:
-                    reduced = emb_pca.transform(emb.reshape(1, -1))[0].astype(np.float32)
+            bundle, scope = self._resolve_model_for_query(str(rec.get("query") or ""))
+            if bundle is None:
+                continue
+            if scope not in grouped:
+                grouped[scope] = (bundle, [])
+            grouped[scope][1].append(idx)
+
+        for scope, (bundle, indices) in grouped.items():
+            clf = bundle["classifier"]
+            scaler = bundle["scaler"]
+            emb_pca = bundle.get("emb_pca")
+            emb_dim = int(bundle.get("emb_dim", 0))
+            version = int(bundle["version"])
+            keep_thresh = float(bundle.get("recommended_keep_threshold", 0.5))
+
+            feat_rows: list[np.ndarray] = []
+            for idx in indices:
+                base_feat = _extract_feature_vector(records[idx])
+                if emb_pca is not None and emb_dim > 0:
+                    emb = emb_by_orig.get(idx)
+                    if emb is not None and len(emb) == emb_dim:
+                        reduced = emb_pca.transform(emb.reshape(1, -1))[0].astype(np.float32)
+                    else:
+                        reduced = np.zeros(emb_pca.n_components_, dtype=np.float32)
+                    full_feat = np.concatenate([base_feat, reduced])
                 else:
-                    reduced = np.zeros(emb_pca.n_components_, dtype=np.float32)
-                full_feat = np.concatenate([base_feat, reduced])
-            else:
-                full_feat = base_feat
-            feat_rows.append(full_feat)
-            scored_indices.append(idx)
+                    full_feat = base_feat
+                feat_rows.append(full_feat)
 
-        if not feat_rows:
-            return preds
+            X = np.vstack(feat_rows)
+            X_scaled = scaler.transform(X)
+            probs = clf.predict_proba(X_scaled)[:, 1]
 
-        X = np.vstack(feat_rows)
-        X_scaled = scaler.transform(X)
-        probs = clf.predict_proba(X_scaled)[:, 1]
+            for pos, idx in enumerate(indices):
+                p = float(probs[pos])
+                dist_from_boundary = abs(p - keep_thresh) / max(keep_thresh, 1.0 - keep_thresh, 0.01)
+                uncertainty = max(0.0, min(1.0, 1.0 - dist_from_boundary))
 
-        for pos, idx in enumerate(scored_indices):
-            p = float(probs[pos])
-            # Uncertainty peaks at 1.0 when p == keep_thresh (maximum active-learning value).
-            dist_from_boundary = abs(p - keep_thresh) / max(keep_thresh, 1.0 - keep_thresh, 0.01)
-            uncertainty = max(0.0, min(1.0, 1.0 - dist_from_boundary))
+                rule_dec = str(records[idx].get("decision", "review"))
+                model_wants_keep = p >= keep_thresh
+                disagrees = (rule_dec == "keep" and not model_wants_keep) or (
+                    rule_dec == "reject"
+                    and model_wants_keep
+                    and "corrupt" not in (records[idx].get("reasons") or [])
+                )
 
-            rule_dec = str(records[idx].get("decision", "review"))
-            model_wants_keep = p >= keep_thresh
-            disagrees = (rule_dec == "keep" and not model_wants_keep) or (
-                rule_dec == "reject" and model_wants_keep and "corrupt" not in (records[idx].get("reasons") or [])
-            )
+                dom = _extract_domain(str(records[idx].get("url") or ""))
+                dom_rep = domain_reps[dom]["keep_rate"] if dom in domain_reps else None
 
-            dom = _extract_domain(str(records[idx].get("url") or ""))
-            dom_rep = domain_reps[dom]["keep_rate"] if dom in domain_reps else None
-
-            preds[idx] = ObserverPrediction(
-                learned_keep_prob=round(p, 4),
-                uncertainty_score=round(uncertainty, 4),
-                model_version=version,
-                domain_reputation=dom_rep,
-                disagrees_with_rules=disagrees,
-            )
+                preds[idx] = ObserverPrediction(
+                    learned_keep_prob=round(p, 4),
+                    uncertainty_score=round(uncertainty, 4),
+                    model_version=version,
+                    domain_reputation=dom_rep,
+                    disagrees_with_rules=disagrees,
+                    model_scope=scope,
+                )
 
         return preds
 
@@ -955,26 +989,42 @@ class QualityObserver:
     def train(
         self,
         *,
+        query: str | None = None,
         min_labels: int = 12,
         min_per_class: int = 4,
         target_precision: float = 0.85,
         force_promote: bool = False,
     ) -> TrainingResult:
-        """Retrain the Observer quality classifier on all accumulated human labels."""
+        """Retrain the global Observer model or a query-specific adapter (*query*)."""
         from sklearn.decomposition import PCA
         from sklearn.linear_model import LogisticRegression
         from sklearn.metrics import f1_score, precision_score, roc_auc_score
         from sklearn.model_selection import StratifiedKFold
         from sklearn.preprocessing import StandardScaler
 
+        norm_query = query.strip().lower() if (query and query.strip()) else None
+        scope_prefix = f"[query:{norm_query}] " if norm_query else "[global] "
+        prev_bundle = self._query_models.get(norm_query) if norm_query else self._model_bundle
+        prev_ver = int(prev_bundle.get("version", 0)) if prev_bundle else 0
+
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT features_json, embedding, human_label
-                FROM samples
-                WHERE human_label IS NOT NULL
-                """
-            ).fetchall()
+            if norm_query:
+                rows = conn.execute(
+                    """
+                    SELECT features_json, embedding, human_label
+                    FROM samples
+                    WHERE human_label IS NOT NULL AND LOWER(query) = ?
+                    """,
+                    (norm_query,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT features_json, embedding, human_label
+                    FROM samples
+                    WHERE human_label IS NOT NULL
+                    """
+                ).fetchall()
 
         total = len(rows)
         y = np.asarray([int(r["human_label"]) for r in rows], dtype=np.int32)
@@ -985,10 +1035,10 @@ class QualityObserver:
             return TrainingResult(
                 promoted=False,
                 reason=(
-                    f"Need at least {min_labels} labels ({min_per_class}+ keep and {min_per_class}+ reject); "
+                    f"{scope_prefix}Need at least {min_labels} labels ({min_per_class}+ keep and {min_per_class}+ reject); "
                     f"currently have {total} ({pos} keep, {neg} reject)."
                 ),
-                model_version=self.active_model_version,
+                model_version=prev_ver,
                 total_labels=total,
                 positive_labels=pos,
                 negative_labels=neg,
@@ -1069,14 +1119,14 @@ class QualityObserver:
                     best_thresh = float(cand_t)
 
         # Gate promotion: require CV AUC >= 0.65 and not worse than previous promoted version - 0.02.
-        prev_auc = float(self._model_bundle.get("cv_auc", 0.0)) if self._model_bundle else 0.0
+        prev_auc = float(prev_bundle.get("cv_auc", 0.0)) if prev_bundle else 0.0
         passes_gate = force_promote or (cv_auc >= 0.65 and cv_auc >= prev_auc - 0.02)
 
         now = datetime.now(timezone.utc).isoformat()
         notes = (
-            f"Promoted (CV AUC={cv_auc:.3f}, F1={best_f1:.3f}, P={best_prec:.3f})"
+            f"{scope_prefix}Promoted (CV AUC={cv_auc:.3f}, F1={best_f1:.3f}, P={best_prec:.3f})"
             if passes_gate
-            else f"Rejected by quality gate (CV AUC={cv_auc:.3f} vs prev={prev_auc:.3f})"
+            else f"{scope_prefix}Rejected by quality gate (CV AUC={cv_auc:.3f} vs prev={prev_auc:.3f})"
         )
 
         with self._connect() as conn:
@@ -1115,6 +1165,7 @@ class QualityObserver:
 
             bundle = {
                 "version": new_version,
+                "query": norm_query,
                 "created_at": now,
                 "classifier": final_clf,
                 "scaler": final_scaler,
@@ -1126,15 +1177,22 @@ class QualityObserver:
                 "recommended_keep_threshold": round(best_thresh, 3),
                 "feature_weights": feature_weights,
             }
-            with self.model_path.open("wb") as fh:
-                pickle.dump(bundle, fh)
-            self._model_bundle = bundle
+            if norm_query:
+                self.query_models_dir.mkdir(parents=True, exist_ok=True)
+                q_path = self.query_models_dir / f"{self._query_slug(norm_query)}.pkl"
+                with q_path.open("wb") as fh:
+                    pickle.dump(bundle, fh)
+                self._query_models[norm_query] = bundle
+            else:
+                with self.model_path.open("wb") as fh:
+                    pickle.dump(bundle, fh)
+                self._model_bundle = bundle
             self.export_learned_policy()
 
         return TrainingResult(
             promoted=passes_gate,
             reason=notes,
-            model_version=new_version if passes_gate else self.active_model_version,
+            model_version=new_version if passes_gate else prev_ver,
             total_labels=total,
             positive_labels=pos,
             negative_labels=neg,
@@ -1144,6 +1202,45 @@ class QualityObserver:
             recommended_keep_threshold=round(best_thresh, 3),
             feature_weights=feature_weights,
         )
+
+    def train_all_queries(
+        self,
+        *,
+        min_labels: int = 12,
+        min_per_class: int = 4,
+        target_precision: float = 0.85,
+        force_promote: bool = False,
+    ) -> dict[str, TrainingResult]:
+        """Train global model plus every query-specific adapter with enough labeled samples."""
+        results: dict[str, TrainingResult] = {
+            "global": self.train(
+                min_labels=min_labels,
+                min_per_class=min_per_class,
+                target_precision=target_precision,
+                force_promote=force_promote,
+            )
+        }
+        with self._connect() as conn:
+            q_rows = conn.execute(
+                """
+                SELECT LOWER(query) AS q, COUNT(*) AS cnt
+                FROM samples
+                WHERE human_label IS NOT NULL AND TRIM(query) != ''
+                GROUP BY LOWER(query)
+                HAVING cnt >= ?
+                """,
+                (min_labels,),
+            ).fetchall()
+        for r in q_rows:
+            q_name = str(r["q"])
+            results[f"query:{q_name}"] = self.train(
+                query=q_name,
+                min_labels=min_labels,
+                min_per_class=min_per_class,
+                target_precision=target_precision,
+                force_promote=force_promote,
+            )
+        return results
 
     # ------------------------------------------------------------------
     # 6. Export Learned Scraping Policy (Closed Loop -> scraper.py)
@@ -1242,6 +1339,15 @@ class QualityObserver:
                     if self._model_bundle
                     else {}
                 ),
+            },
+            "query_adapters": {
+                q: {
+                    "version": int(b["version"]),
+                    "cv_auc": round(float(b["cv_auc"]), 4),
+                    "cv_f1": round(float(b["cv_f1"]), 4),
+                    "recommended_keep_threshold": b.get("recommended_keep_threshold"),
+                }
+                for q, b in sorted(self._query_models.items())
             },
             "provider_reputations": self.get_provider_reputations(min_samples=1),
             "policy_path": str(self.policy_path),
@@ -1471,7 +1577,16 @@ class QualityObserver:
                 "effective_yield": overall_yield,
                 "keep_rate": overall_keep_rate,
                 "policy_blocked_urls": tot_policy_blocked,
-                "provider_reputations": self.get_provider_reputations(min_samples=1),
+                "query_adapters": {
+                q: {
+                    "version": int(b["version"]),
+                    "cv_auc": round(float(b["cv_auc"]), 4),
+                    "cv_f1": round(float(b["cv_f1"]), 4),
+                    "recommended_keep_threshold": b.get("recommended_keep_threshold"),
+                }
+                for q, b in sorted(self._query_models.items())
+            },
+            "provider_reputations": self.get_provider_reputations(min_samples=1),
                 "low_quality_domains": blocked_domains,
                 "top_domains": top_domains,
             },
