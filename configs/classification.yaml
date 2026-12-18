@@ -1,0 +1,27 @@
+# High-sharpness, color-preserving curation recipe for fine-grained image classification
+name: classification
+min_quality_keep: 60.0
+min_quality_review: 42.0
+use_semantic: true
+observer_weight: 0.40
+
+technical:
+  min_dimension: 320
+  target_dimension: 640
+  max_aspect_ratio: 2.5
+  min_sharpness: 0.24        # Enforces crisp detail & texture
+  min_information: 0.40
+  reject_grayscale: true     # Preserves color cues for classification
+
+semantic:
+  model_id: google/siglip-base-patch16-224
+  batch_size: 16
+  dedupe_threshold: 0.90     # Stricter near-duplicate filtering
+  phash_threshold: 6
+  min_relevance: 0.42
+  max_junk_prob: 0.55        # Filters diagrams, packaging, and text graphics
+
+detectors:
+  enable_text_watermark: true
+  max_text_watermark_score: 0.45
+  enable_object_check: false

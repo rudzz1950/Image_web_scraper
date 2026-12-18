@@ -1,0 +1,31 @@
+# Generic curation recipe for object-detection datasets (YOLO / open-vocabulary bounding-box check)
+name: object_detection
+min_quality_keep: 58.0
+min_quality_review: 40.0
+use_semantic: true
+observer_weight: 0.40
+
+technical:
+  min_dimension: 320
+  target_dimension: 640
+  max_aspect_ratio: 2.8
+  min_sharpness: 0.20
+  min_information: 0.38
+  reject_grayscale: false
+
+semantic:
+  model_id: google/siglip-base-patch16-224
+  batch_size: 16
+  dedupe_threshold: 0.91     # Removes repeated catalog/stock angles
+  phash_threshold: 6
+  min_relevance: 0.40
+  max_junk_prob: 0.55
+
+detectors:
+  enable_text_watermark: true
+  max_text_watermark_score: 0.48
+  enable_object_check: true  # Verifies target object presence & box coverage via YOLO-World
+  yolo_model: yolov8s-worldv2.pt
+  object_conf: 0.20
+  min_box_area: 0.03
+  max_box_area: 0.95

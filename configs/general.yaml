@@ -1,0 +1,27 @@
+# Balanced generic curation recipe for general-purpose image datasets
+name: general
+min_quality_keep: 55.0
+min_quality_review: 38.0
+use_semantic: true
+observer_weight: 0.40
+
+technical:
+  min_dimension: 256
+  target_dimension: 512
+  max_aspect_ratio: 3.0
+  min_sharpness: 0.18
+  min_information: 0.35
+  reject_grayscale: false
+
+semantic:
+  model_id: google/siglip-base-patch16-224
+  batch_size: 16
+  dedupe_threshold: 0.92
+  phash_threshold: 6
+  min_relevance: 0.35
+  max_junk_prob: 0.62
+
+detectors:
+  enable_text_watermark: true
+  max_text_watermark_score: 0.55
+  enable_object_check: false
