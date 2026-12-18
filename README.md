@@ -1,6 +1,10 @@
 # Autonomous Image Acquisition, Quality Curation & Continuous-Learning Engine
 
-A production-hardened, closed-loop Computer Vision dataset engine that takes you from **Topic → Quantity → Quality → Continuous Learning → Training-Ready Dataset** — runnable either as a **single-command local CLI** or as a **distributed RabbitMQ + Redis + S3/MinIO pipeline**.
+[![Tests](https://github.com/rudzz1950/Image_web_scraper/actions/workflows/tests.yml/badge.svg)](https://github.com/rudzz1950/Image_web_scraper/actions/workflows/tests.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
+![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
+
+A production-hardened, closed-loop Computer Vision dataset engine that takes you from **Topic → Quantity → Quality → Synthetic Expansion → Continuous Learning → Training-Ready Dataset** — runnable either as a **single-command local CLI** or as a **distributed RabbitMQ + Redis + S3/MinIO pipeline**.
 
 ---
 
@@ -15,6 +19,7 @@ A production-hardened, closed-loop Computer Vision dataset engine that takes you
    - [Layer 3: 5-Stage Quality, Safety & Compliance Engine (`evaluate.py` + `curator/`)](#layer-3-5-stage-quality-safety--compliance-engine-evaluatepy--curator)
    - [Layer 4: Continuous-Learning Quality Observer & Efficiency Analytics (`observer.py`)](#layer-4-continuous-learning-quality-observer--efficiency-analytics-observerpy)
    - [Layer 5: Distributed Infrastructure (`distributed/` + `docker-compose.yml`)](#layer-5-distributed-infrastructure-distributed--docker-composeyml)
+   - [Layer 6: Synthetic Data Generator & 4-Pillar Quality Auditor (`synthetic.py`)](#layer-6-synthetic-data-generator--4-pillar-quality-auditor-syntheticpy)
 5. [Algorithmic Inspirations From Best-in-Class OSS](#5-algorithmic-inspirations-from-best-in-class-oss)
 6. [Installation & Hardware Requirements](#6-installation--hardware-requirements)
 7. [Quick Start & End-to-End Workflows](#7-quick-start--end-to-end-workflows)
@@ -37,6 +42,7 @@ This repository solves the entire lifecycle in one cohesive system:
 | **YOLO Object-Detection Datasets** | Verifies target object presence & bounding-box coverage via **YOLO-World**, writes YOLO `images/` + `labels/` `.txt` pseudo-labels + ready-to-train `data.yaml`. | `python build_dataset.py "<topic>" --target 200 --task object_detection` |
 | **Commercial / Privacy-Safe Datasets** | Enforces strict Creative Commons / open-license allowlists (`CC0`, `PDM`, `CC-BY`, `CC-BY-SA`), SigLIP NSFW/violence filtering, and OpenCV PII face blurring. | `python build_dataset.py "<topic>" --target 200 --cc-only --blur-pii` |
 | **Curating Real Field / Camera Datasets** | Run `evaluate.py` + `observer.py` on **any existing local folder or S3 bucket** (even without scraping) to clean blur, dupes, outliers, and drift. | `python evaluate.py ./camera_dump --config configs/general.yaml --export ./clean` |
+| **Synthetic Expansion & Sim-to-Real Auditing** | Generate physics domain-randomized or copy-paste synthetic images (+ YOLO labels) and audit realism, coverage, C2ST separability, and val-leakage against real data. | `python synthetic.py generate ...` & `python synthetic.py audit ...` |
 | **Multi-Node Team Pipelines (10k–100k+ Images)** | Decouple IO scraping, CPU hygiene, **warm persistent micro-batched GPU inference**, and Observer finalization across machines using RabbitMQ + Redis + S3/MinIO. | `docker compose --profile s3 up -d` + `python -m distributed.submit ...` |
 
 ---
@@ -228,6 +234,17 @@ Pass a single topic and target size; `build_dataset.py` orchestrates the entire 
 * **Redis Shared State (`distributed/state.py`)**: Atomic `inflight` termination counters, `SET NX EX` distributed locks on `FinalizeWorker`, URL & SHA-256 deduplication sets, shared provider rate limiter, live policy mirror, FP16 embedding cache, and live progress counters.
 * **Multi-Node Storage (`distributed/storage.py`)**: `LocalStorage` (default) or `S3Storage` (`boto3` for AWS S3, MinIO, or Cloudflare R2) with optional MinIO service via `docker compose --profile s3 up -d`.
 
+### Layer 6: Synthetic Data Generator & 4-Pillar Quality Auditor (`synthetic.py`)
+* **Local Synthetic Generation (`synthetic.py generate`)**:
+  * `augment` mode: physics-based domain randomization (exposure/contrast/saturation jitter, warm/cool color temperature shifts, directional shadows, atmospheric haze, motion blur/defocus, sensor noise, horizontal flips) that transforms YOLO bounding boxes cleanly when `--labels-dir` is supplied.
+  * `copypaste` mode: extracts foreground objects (from YOLO boxes or central crops with feathered alpha edges) and composites onto randomized real or procedural backgrounds with scale/lighting jitter and exact regenerated YOLO labels.
+* **4-Pillar Real-vs-Synthetic Quality Audit (`synthetic.py audit`)**:
+  1. **Fidelity / Sim-to-Real Gap**: **Fréchet Embedding Distance** (FID-style in SigLIP space) + multi-scale **RBF-Kernel MMD** (CMMD-style).
+  2. **Manifold Realism & Coverage *(Kynkäänniemi et al.)***: kNN **Manifold Precision** (detects uncanny/off-manifold renders) and **Manifold Recall** (detects mode collapse).
+  3. **C2ST Separability**: 5-fold CV `LogisticRegression` ROC-AUC (`real=1` vs. `synthetic=0`) measuring how easily a classifier distinguishes synthetic from real.
+  4. **Integrity Checks**: **Real-Val Leakage** (`max_cosine >= 0.94`) and **Intra-Synthetic Mode-Collapse Duplicate Rate**.
+  * Outputs `synthetic_audit.json` (`PASS` / `WARN` / `FAIL` + actionable diagnostics) and a zero-CDN **`synthetic_audit_report.html`** featuring an interactive **Joint Real-vs-Synthetic 2D Embedding Map**.
+
 ---
 
 ## 5. Algorithmic Inspirations From Best-in-Class OSS
@@ -395,6 +412,15 @@ python synthetic.py audit ./datasets/topic/dataset/val ./synth_aug -o ./synth_au
 * `python observer.py policy` — Export and print `learned_policy.json`.
 * `python observer.py metrics [--json]` — Print the 3-layer efficiency scorecard.
 * `python observer.py dashboard [-o efficiency_dashboard.html]` — Generate offline SVG efficiency dashboard.
+
+### `synthetic.py`
+* `python synthetic.py generate <source_dir> -o <out_dir> [-n 50] [--mode augment|copypaste] [--labels-dir <dir>] [--backgrounds-dir <dir>] [--strength 0.7]` — Generate synthetic images (+ transformed/regenerated YOLO labels).
+* `python synthetic.py audit <real_dir> <synth_dir> [-o <out_dir>] [--no-semantic] [--leakage-threshold 0.94] [--json]` — Run 4-pillar real-vs-synthetic quality audit and write `synthetic_audit_report.html`.
+
+### `distributed.*`
+* `python -m distributed.workers <scrape|technical|gpu|finalize>` — Run any horizontally scalable worker role (`--rabbitmq-url`, `--redis-url`, `--device`).
+* `python -m distributed.submit "<topic>" -n <target> [--task general|classification|object_detection] [--local-sim]` — Submit a job and stream live Redis progress (or run locally in threads with `--local-sim`).
+* `python -m distributed.dlq <list|replay|purge>` — Inspect, selectively replay (`--routing-key`), or purge (`--yes`) dead-lettered messages in `q.dlq`.
 
 ---
 
